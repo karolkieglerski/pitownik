@@ -69,16 +69,207 @@ function formatDate(isoOrDateVal) {
   return `${d}.${m}.${y}`;
 }
 
+/**
+ * Trade date with its tax date (settlement) in brackets, e.g.
+ * "05.01.2026 (rozl. 07.01.2026)". Bare date when both are the same.
+ */
+function fmtWithSettle(iso, settleIso) {
+  if (!iso) return '—';
+  const tax = settlementDate(iso, settleIso);
+  return tax === iso
+    ? esc(formatDate(iso))
+    : `${esc(formatDate(iso))} <span class="muted-text">(rozl. ${esc(formatDate(tax))})</span>`;
+}
+
 /** Subtract n calendar days from an ISO date string; return new ISO string. */
 function subtractDays(isoDate, n) {
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
   dt.setUTCDate(dt.getUTCDate() - n);
+  return isoDateOf(dt);
+}
+
+/** ISO "YYYY-MM-DD" string for a Date object (UTC components). */
+function isoDateOf(dt) {
   return [
     String(dt.getUTCFullYear()),
     String(dt.getUTCMonth() + 1).padStart(2, '0'),
     String(dt.getUTCDate()).padStart(2, '0'),
   ].join('-');
+}
+
+// ─────────────────────────────────────────────────────────────
+// Settlement dates (dzień rozliczenia = przeniesienie własności)
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Day the tax event happens. Przychód z odpłatnego zbycia papierów
+ * wartościowych powstaje w momencie przeniesienia na nabywcę własności
+ * (art. 17 ust. 1ab pkt 1 ustawy o PIT), a to przy transakcjach
+ * giełdowych następuje przy rozliczeniu (art. 7 ust. 2 ustawy o obrocie
+ * instrumentami finansowymi). Rozliczenie: T+2 (rynek UE) albo T+1
+ * (rynek USA od 28.05.2024). Raporty, które podają własną datę
+ * rozliczenia (IBKR — kolumna "Settle Date"), przekazują ją wprost
+ * i wtedy wygrywa ona z ustawieniem.
+ */
+let settlementMode = 'T2'; // 'T2' | 'T1' | 'trade'
+
+function setSettlementMode(mode) {
+  if (!['T2', 'T1', 'trade'].includes(mode)) {
+    throw new Error(`Nieznany tryb rozliczenia: ${mode}`);
+  }
+  settlementMode = mode;
+}
+
+function getSettlementMode() {
+  return settlementMode;
+}
+
+/**
+ * Add n settlement (business) days to an ISO date string. Weekends and
+ * Polish public holidays are skipped — no settlement happens then.
+ * Foreign holidays (US market under T+1) are not modelled.
+ */
+function addBusinessDays(isoDate, n) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  let left = n;
+  while (left > 0) {
+    dt.setUTCDate(dt.getUTCDate() + 1);
+    const dow = dt.getUTCDay();
+    const iso = isoDateOf(dt);
+    if (dow !== 0 && dow !== 6 && !isPolishHoliday(iso)) left--;
+  }
+  return isoDateOf(dt);
+}
+
+/** Easter Sunday (Gregorian) via the Meeus/Jones/Butcher algorithm. */
+function easterSunday(year) {
+  const a = year % 19, b = Math.floor(year / 100), c = year % 100;
+  const d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4), k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Polish public holidays (dni ustawowo wolne od pracy): fixed dates plus
+ * Easter Sunday, Easter Monday (Wielkanoc / Poniedziałek Wielkanocny)
+ * and Corpus Christi (Boże Ciało — 60 days after Easter).
+ */
+function isPolishHoliday(isoDate) {
+  const md = isoDate.slice(5);
+  const fixed = new Set([
+    '01-01', // Nowy Rok
+    '01-06', // Trzech Króli
+    '05-01', // Święto Pracy
+    '05-03', // Święto Konstytucji 3 Maja
+    '08-15', // Wniebowzięcie NMP
+    '11-01', // Wszystkich Świętych
+    '11-11', // Święto Niepodległości
+    '12-25', // Boże Narodzenie
+    '12-26', // Drugi dzień Świąt Bożego Narodzenia
+  ]);
+  if (fixed.has(md)) return true;
+
+  const easter = easterSunday(Number(isoDate.slice(0, 4)));
+  return isoDate === easter ||
+    isoDate === subtractDays(easter, -1) ||   // Poniedziałek Wielkanocny
+    isoDate === subtractDays(easter, -60);    // Boże Ciało
+}
+
+/** Tax date for a transaction date; an explicit settle date always wins. */
+function settlementDate(iso, explicitSettleIso = null) {
+  if (!iso) return iso;
+  if (explicitSettleIso) return explicitSettleIso;
+  if (settlementMode === 'trade') return iso;
+  return addBusinessDays(iso, settlementMode === 'T1' ? 1 : 2);
+}
+
+/** Tax date of the revenue leg / cost leg of a closed position. */
+function saleTaxIso(p) {
+  return settlementDate(p.saleIso, p.saleSettleIso);
+}
+
+function costTaxIso(p) {
+  return settlementDate(p.costIso, p.costSettleIso);
+}
+
+// ─────────────────────────────────────────────────────────────
+// Rounding & tax (art. 63 Ordynacji podatkowej, stawka 19%)
+// ─────────────────────────────────────────────────────────────
+
+const TAX_RATE = 0.19;
+
+/**
+ * art. 63 § 1 Ordynacji podatkowej: podstawę obliczenia podatku i sam
+ * podatek zaokrągla się do pełnych złotych (końcówki od 50 gr w górę).
+ */
+function roundPln(x) {
+  return x < 0 ? -Math.round(-x) : Math.round(x);
+}
+
+/**
+ * art. 63 § 1a Ordynacji podatkowej: podstawy opodatkowania i kwoty
+ * podatków od art. 30a ust. 1 pkt 1-3 ustawy o PIT (m.in. dywidendy
+ * i odsetki) zaokrągla się do pełnych groszy w górę.
+ */
+function roundUpGrosze(x) {
+  const v = Math.ceil(x * 100 - 1e-6) / 100;
+  return v === 0 ? 0 : v; // bez -0
+}
+
+/**
+ * Podstawa i podatek dla kapitałów pieniężnych (PIT-38).
+ * Strata w danym roku nie daje podatku ujemnego — można ją odnieść
+ * na lata kolejne (art. 9 ust. 2 ustawy o PIT: max 50% kwoty straty
+ * rocznie, nie więcej niż dochód roku, przez 5 lat).
+ */
+function taxFromBase(taxablePln, lossDeductionPln = 0) {
+  const deduction = Math.max(0, Math.min(lossDeductionPln || 0, Math.max(0, taxablePln)));
+  const base = roundPln(taxablePln - deduction);
+  const tax = base > 0 ? roundPln(base * TAX_RATE) : 0;
+  return { deduction, base, tax };
+}
+
+// ─────────────────────────────────────────────────────────────
+// Position → PLN (art. 11a ust. 1 i 2 ustawy o PIT: kurs NBP
+// z ostatniego dnia roboczego poprzedzającego dzień uzyskania
+// przychodu / poniesienia kosztu)
+// ─────────────────────────────────────────────────────────────
+
+/** Fees of a closed position: acquisition leg + sale leg. */
+function posFees(p) {
+  return (p.buyFeeValue || 0) + (p.saleFeeValue || 0);
+}
+
+/** Cost of a position in its own currency (fees optional). */
+function posCostValue(p, includeFees = true) {
+  return p.costValue + (includeFees ? posFees(p) : 0);
+}
+
+/** Przychód w PLN — kursem z dnia rozliczenia sprzedaży. */
+function posRevenuePln(p, rates, currency = p.currency) {
+  return p.revenueValue * rateFor(rates, currency, saleTaxIso(p)).rate;
+}
+
+/**
+ * Koszty w PLN. Nabycie (i prowizja zakupu) — kursem z dnia rozliczenia
+ * zakupu; prowizja sprzedaży jest ponoszona przy zbyciu, więc idzie
+ * kursem z dnia rozliczenia sprzedaży (art. 11a ust. 2).
+ */
+function posCostPln(p, rates, currency = p.currency, includeFees = true) {
+  const costRate = rateFor(rates, currency, costTaxIso(p)).rate;
+  let cost = (p.costValue + (includeFees ? (p.buyFeeValue || 0) : 0)) * costRate;
+  if (includeFees && p.saleFeeValue) {
+    cost += p.saleFeeValue * rateFor(rates, currency, saleTaxIso(p)).rate;
+  }
+  return cost;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -226,6 +417,8 @@ function readXtbReport(arrayBuffer, fileName) {
     cellDates: false, // keep dates as raw Excel serial numbers
   });
 
+  const currency = xtbCurrency(workbook, fileName);
+
   const closedWs = xtbSheet(workbook, 'Closed Positions');
   if (!closedWs) throw new Error('Nie znaleziono arkusza "Closed Positions"');
 
@@ -250,16 +443,28 @@ function readXtbReport(arrayBuffer, fileName) {
           `Pozycja ${String(r['Ticker'] ?? '?').trim()} bez daty otwarcia/zamknięcia`);
       }
 
+      // Commission / Swap / Taxes are separate columns in the statement.
+      // The file does not split them between the opening and the closing
+      // trade, so they are split evenly: the acquisition part is converted
+      // at the purchase rate, the sale part at the sale rate (art. 11a
+      // ust. 2 ustawy o PIT). Whether Purchase/Sale Value already include
+      // them is report-dependent — hence the UI toggle in the results.
+      const fees = ['Commission', 'Swap', 'Taxes']
+        .reduce((s, col) => s + Math.abs(Number(r[col] ?? 0) || 0), 0);
+
       return {
         instrument: String(r['Instrument'] ?? '').trim(),
         ticker: String(r['Ticker'] ?? '').trim(),
         category: String(r['Category'] ?? '').trim(),
         type,
+        currency,
         volume: Number(r['Volume'] ?? 0) || 0,
         openPrice: Number(r['Open Price'] ?? 0) || 0,
         closePrice: Number(r['Close Price'] ?? 0) || 0,
         costValue: Number(r['Purchase Value'] ?? 0) || 0,
         revenueValue: Number(r['Sale Value'] ?? 0) || 0,
+        buyFeeValue: fees / 2,
+        saleFeeValue: fees / 2,
         profit: Number(r['Profit/Loss'] ?? 0) || 0,
         saleIso,
         costIso,
@@ -283,66 +488,77 @@ function readXtbReport(arrayBuffer, fileName) {
   }
 
   return {
-    currency: xtbCurrency(workbook, fileName),
+    currency,
     positions,
     interestOps,
     interestTaxOps,
   };
 }
 
-/** Group XTB positions by sale date (ISO string key), sorted chronologically. */
+/**
+ * Group XTB positions by the tax date of the sale (settlement date —
+ * the day the revenue arises), sorted chronologically.
+ */
 function xtbGroupBySaleDate(positions) {
   const groups = new Map();
   for (const p of positions) {
-    if (!groups.has(p.saleIso)) groups.set(p.saleIso, []);
-    groups.get(p.saleIso).push(p);
+    const key = saleTaxIso(p);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(p);
   }
   return new Map([...groups.entries()].sort((a, b) => a[0].localeCompare(b[0])));
 }
 
 /**
  * NBP rate entry for one XTB row. Accounts held in PLN need no conversion
- * (rate 1). Otherwise the rates map holds the NBP rate from the day before
- * the transaction date — the same rule as in the E*TRADE flow.
+ * (rate 1). Otherwise the rates map holds the NBP rate from the last
+ * business day before the tax date (day of settlement) — the same rule
+ * as in the E*TRADE flow.
  */
 function xtbRate(rates, currency, iso) {
-  if (currency === 'PLN') return { rate: 1, effectiveDate: null };
-  const entry = rates.get(iso);
-  if (!entry) throw new Error(`Brak kursu NBP dla daty ${iso}`);
-  return entry;
+  return rateFor(rates, currency, iso);
 }
 
 /**
  * Per-tax-year XTB summary: revenue, cost and taxable amount in the
  * account currency and PLN plus the 19% tax. Each side is converted at
- * the NBP rate of its own transaction date (revenue — sale date, cost —
- * purchase date), exactly like ESPP costs in the E*TRADE flow.
+ * the NBP rate of its own tax date (revenue — sale settlement date, cost —
+ * purchase settlement date), with the sale-leg fee converted at the sale
+ * rate. Podstawa i podatek są zaokrąglone do pełnych złotych
+ * (art. 63 § 1 Ordynacji podatkowej).
  */
-function xtbYearSummaries(positions, rates, currency) {
+function xtbYearSummaries(positions, rates, currency, includeFees = true) {
   const byYear = new Map();
   for (const p of positions) {
-    const year = p.saleIso.slice(0, 4);
+    const year = saleTaxIso(p).slice(0, 4);
     if (!byYear.has(year)) {
-      byYear.set(year, { year, revenue: 0, revenuePln: 0, cost: 0, costPln: 0 });
+      byYear.set(year, {
+        year, revenue: 0, revenuePln: 0, cost: 0, costPln: 0, fees: 0, feesPln: 0,
+      });
     }
     const y = byYear.get(year);
-    const saleRate = xtbRate(rates, currency, p.saleIso).rate;
-    const costRate = xtbRate(rates, currency, p.costIso).rate;
     y.revenue += p.revenueValue;
-    y.revenuePln += p.revenueValue * saleRate;
-    y.cost += p.costValue;
-    y.costPln += p.costValue * costRate;
+    y.revenuePln += posRevenuePln(p, rates, currency);
+    y.cost += posCostValue(p, includeFees);
+    y.costPln += posCostPln(p, rates, currency, includeFees);
+    y.fees += posFees(p);
+    y.feesPln += includeFees
+      ? (p.buyFeeValue || 0) * rateFor(rates, currency, costTaxIso(p)).rate
+        + (p.saleFeeValue || 0) * rateFor(rates, currency, saleTaxIso(p)).rate
+      : 0;
   }
 
   return [...byYear.values()]
     .sort((a, b) => a.year.localeCompare(b.year))
     .map(y => {
       const taxablePln = y.revenuePln - y.costPln;
+      const t = taxFromBase(taxablePln);
       return {
         ...y,
         taxable: y.revenue - y.cost,
         taxablePln,
-        taxPln: Math.round(Math.max(0, taxablePln) * 0.19 * 100) / 100,
+        basePln: t.base,
+        taxPln: t.tax,
       };
     });
 }
@@ -516,11 +732,15 @@ async function fetchNbpChunk(currencyCode, fromIso, toIso) {
 // Grouping
 // ─────────────────────────────────────────────────────────────
 
-/** Group transactions by sale date (ISO string key). Preserves order. */
+/**
+ * Group transactions by the tax date of the sale: the settlement date,
+ * when the revenue arises (art. 17 ust. 1ab pkt 1 ustawy o PIT).
+ * Preserves order.
+ */
 function groupBySaleDate(transactions) {
   const groups = new Map();
   for (const t of transactions) {
-    const key = parseDateToIso(t['Date Sold']);
+    const key = settlementDate(parseDateToIso(t['Date Sold']));
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(t);
   }
@@ -596,9 +816,10 @@ function renderTransactionsTable(txns, isRsu, saleRate) {
   </table>`;
 }
 
-function renderSaleGroup(dateSoldIso, txns, nbpRates) {
+function renderSaleGroup(taxIso, txns, nbpRates) {
   const { rate: saleRate, effectiveDate: saleRateDate } =
-    nbpRates.get(dateSoldIso);
+    nbpRates.get(taxIso);
+  const saleTradeIso = parseDateToIso(txns[0]['Date Sold']);
 
   const isEspp  = txns.every(t => t['Plan Type'] === 'ESPP');
   const isRsu   = txns.every(t => t['Plan Type'] === 'RS');
@@ -622,8 +843,9 @@ function renderSaleGroup(dateSoldIso, txns, nbpRates) {
 
   if (isEspp) {
     packageCostUsd = txns.reduce((s, t) => s + (t['Acquisition Cost'] ?? 0), 0);
-    const purchaseIso = parseDateToIso(txns[0]['Purchase Date']);
-    ({ rate: costRate, effectiveDate: costRateDate } = nbpRates.get(purchaseIso));
+    // Koszt jest ponoszony przy nabyciu — kurs z dnia rozliczenia zakupu.
+    const purchaseTaxIso = settlementDate(parseDateToIso(txns[0]['Purchase Date']));
+    ({ rate: costRate, effectiveDate: costRateDate } = nbpRates.get(purchaseTaxIso));
     packageCostPln = packageCostUsd * costRate;
   }
 
@@ -649,9 +871,14 @@ function renderSaleGroup(dateSoldIso, txns, nbpRates) {
   return `
   <div class="sale-group ${typeClass}">
     <div class="sale-header">
+      ${saleTradeIso && saleTradeIso !== taxIso ? `
       <div class="meta-row">
-        <span class="meta-label">Data sprzedaży:</span>
-        <span class="meta-value">${esc(formatDate(dateSoldIso))}</span>
+        <span class="meta-label">Data transakcji sprzedaży:</span>
+        <span class="meta-value">${esc(formatDate(saleTradeIso))}</span>
+      </div>` : ''}
+      <div class="meta-row">
+        <span class="meta-label">Data rozliczenia (przychód):</span>
+        <span class="meta-value">${esc(formatDate(taxIso))}</span>
       </div>
       <div class="meta-row">
         <span class="meta-label">Typ:</span>
@@ -715,49 +942,24 @@ function renderSaleGroup(dateSoldIso, txns, nbpRates) {
   </div>`;
 }
 
-function renderResults(transactions, nbpRates) {
-  const groups = groupBySaleDate(transactions);
+/**
+ * Podsumowanie roczne przepływu E*TRADE (RSU + ESPP) dla jednego roku
+ * podatkowego. Rok wyznacza data rozliczenia sprzedaży — sprzedaż
+ * z końcówki grudnia przechodzi na następny rok. Podstawa i podatek
+ * zaokrąglone do pełnych złotych (art. 63 § 1 Ordynacji podatkowej);
+ * podatek nigdy nie jest ujemny — przy stracie 0.
+ */
+function renderEtradeAnnualSummary(y) {
+  const procUsd  = y.rsuUsd + y.esppProcUsd;
+  const procPln  = y.rsuPln + y.esppProcPln;
+  const costUsd  = y.esppCostUsd;
+  const costPln  = y.esppCostPln;
+  const taxUsd   = procUsd - costUsd;
+  const taxPln   = procPln - costPln;
 
-  let grandRsuUsd      = 0, grandRsuPln      = 0;
-  let grandEsppProcUsd = 0, grandEsppProcPln = 0;
-  let grandEsppCostUsd = 0, grandEsppCostPln = 0;
-
-  const groupHtmlParts = [];
-
-  for (const [dateSoldIso, txns] of groups) {
-    const { rate: saleRate } = nbpRates.get(dateSoldIso);
-
-    // Accumulate per-transaction to handle mixed RSU+ESPP groups correctly
-    for (const t of txns) {
-      const proceeds    = t['Total Proceeds'] ?? 0;
-      const proceedsPln = proceeds * saleRate;
-
-      if (t['Plan Type'] === 'ESPP') {
-        grandEsppProcUsd += proceeds;
-        grandEsppProcPln += proceedsPln;
-        const costUsd     = t['Acquisition Cost'] ?? 0;
-        const purchaseIso = parseDateToIso(t['Purchase Date']);
-        const { rate: costRate } = nbpRates.get(purchaseIso);
-        grandEsppCostUsd += costUsd;
-        grandEsppCostPln += costUsd * costRate;
-      } else {
-        grandRsuUsd += proceeds;
-        grandRsuPln += proceedsPln;
-      }
-    }
-
-    groupHtmlParts.push(renderSaleGroup(dateSoldIso, txns, nbpRates));
-  }
-
-  const grandProcUsd  = grandRsuUsd + grandEsppProcUsd;
-  const grandProcPln  = grandRsuPln + grandEsppProcPln;
-  const grandTaxUsd   = grandProcUsd - grandEsppCostUsd;
-  const grandTaxPln   = grandProcPln - grandEsppCostPln;
-  const taxPln        = Math.round(grandTaxPln * 0.19 * 100) / 100;
-
-  const annualHtml = `
+  return `
   <div class="annual-summary">
-    <div class="annual-title">Podsumowanie roczne (do PIT-38)</div>
+    <div class="annual-title">Podsumowanie roczne ${esc(y.year)} (do PIT-38)</div>
     <table class="annual-table">
       <thead>
         <tr><th></th><th>USD</th><th>PLN</th><th></th></tr>
@@ -765,53 +967,93 @@ function renderResults(transactions, nbpRates) {
       <tbody>
         <tr>
           <td>Przychód RSU</td>
-          <td class="num">${fmt(grandRsuUsd)}</td>
-          <td class="num">${fmt(grandRsuPln)}</td>
+          <td class="num">${fmt(y.rsuUsd)}</td>
+          <td class="num">${fmt(y.rsuPln)}</td>
           <td></td>
         </tr>
         <tr>
           <td>Przychód ESPP</td>
-          <td class="num">${fmt(grandEsppProcUsd)}</td>
-          <td class="num">${fmt(grandEsppProcPln)}</td>
+          <td class="num">${fmt(y.esppProcUsd)}</td>
+          <td class="num">${fmt(y.esppProcPln)}</td>
           <td></td>
         </tr>
         <tr>
           <td>Koszt uzyskania (ESPP)</td>
-          <td class="num">${fmt(grandEsppCostUsd)}</td>
-          <td class="num">${fmt(grandEsppCostPln)}</td>
+          <td class="num">${fmt(costUsd)}</td>
+          <td class="num">${fmt(costPln)}</td>
           <td></td>
         </tr>
         <tr class="separator-row"><td colspan="4"></td></tr>
         <tr class="highlight-row">
           <td>Przychód łączny</td>
-          <td class="num">${fmt(grandProcUsd)}</td>
-          <td class="num">${fmt(grandProcPln)}</td>
-          <td class="note">← poz. 22 PIT-38</td>
+          <td class="num">${fmt(procUsd)}</td>
+          <td class="num">${fmt(roundPln(procPln))}</td>
+          <td class="note">← poz. 22 PIT-38 (do pełnych zł)</td>
         </tr>
         <tr class="highlight-row">
           <td>Koszty łączne</td>
-          <td class="num">${fmt(grandEsppCostUsd)}</td>
-          <td class="num">${fmt(grandEsppCostPln)}</td>
-          <td class="note">← poz. 23 PIT-38</td>
+          <td class="num">${fmt(costUsd)}</td>
+          <td class="num">${fmt(roundPln(costPln))}</td>
+          <td class="note">← poz. 23 PIT-38 (do pełnych zł)</td>
         </tr>
         <tr class="highlight-row">
           <td>Do opodatkowania</td>
-          <td class="num">${fmt(grandTaxUsd)}</td>
-          <td class="num">${fmt(grandTaxPln)}</td>
+          <td class="num">${fmt(taxUsd)}</td>
+          <td class="num">${fmt(taxPln)}</td>
           <td class="note">← poz. 29 PIT-ZG</td>
         </tr>
-        <tr class="tax-final-row">
-          <td>Podatek (19%)</td>
-          <td></td>
-          <td class="num tax-amount">${fmt(taxPln)} PLN</td>
-          <td></td>
-        </tr>
+        ${taxRowsHtml(taxPln, 3)}
       </tbody>
     </table>
   </div>`;
+}
 
-  const esppProfitUsd = grandEsppProcUsd - grandEsppCostUsd;
-  const esppProfitPln = grandEsppProcPln - grandEsppCostPln;
+function renderResults(transactions, nbpRates) {
+  const groups = groupBySaleDate(transactions); // klucz = data rozliczenia
+
+  const byYear = new Map();
+  const groupHtmlParts = [];
+
+  for (const [taxIso, txns] of groups) {
+    const { rate: saleRate } = nbpRates.get(taxIso);
+    const year = taxIso.slice(0, 4);
+    if (!byYear.has(year)) {
+      byYear.set(year, {
+        year,
+        rsuUsd: 0, rsuPln: 0,
+        esppProcUsd: 0, esppProcPln: 0,
+        esppCostUsd: 0, esppCostPln: 0,
+      });
+    }
+    const y = byYear.get(year);
+
+    // Accumulate per-transaction to handle mixed RSU+ESPP groups correctly
+    for (const t of txns) {
+      const proceeds    = t['Total Proceeds'] ?? 0;
+      const proceedsPln = proceeds * saleRate;
+
+      if (t['Plan Type'] === 'ESPP') {
+        y.esppProcUsd += proceeds;
+        y.esppProcPln += proceedsPln;
+        const costUsd     = t['Acquisition Cost'] ?? 0;
+        const purchaseTaxIso = settlementDate(parseDateToIso(t['Purchase Date']));
+        const { rate: costRate } = nbpRates.get(purchaseTaxIso);
+        y.esppCostUsd += costUsd;
+        y.esppCostPln += costUsd * costRate;
+      } else {
+        y.rsuUsd += proceeds;
+        y.rsuPln += proceedsPln;
+      }
+    }
+
+    groupHtmlParts.push(renderSaleGroup(taxIso, txns, nbpRates));
+  }
+
+  const years = [...byYear.values()].sort((a, b) => a.year.localeCompare(b.year));
+  const annualHtml = years.map(renderEtradeAnnualSummary).join('');
+
+  const esppProfitUsd = years.reduce((s, y) => s + y.esppProcUsd - y.esppCostUsd, 0);
+  const esppProfitPln = years.reduce((s, y) => s + y.esppProcPln - y.esppCostPln, 0);
   const esppInfoHtml  = esppProfitUsd > 0 ? `
   <div class="espp-info">
     <p>💡 Dzięki uczestnictwie w programie ESPP zarobiłeś w tym roku:</p>
@@ -820,46 +1062,47 @@ function renderResults(transactions, nbpRates) {
       <span class="muted-text">(przed podatkiem)</span>
     </p>
     <p class="profit-figure">
-      ${fmt(esppProfitPln - esppProfitPln * 0.19)} PLN
+      ${fmt(esppProfitPln - taxFromBase(esppProfitPln).tax)} PLN
       <span class="muted-text">(po podatku 19%)</span>
     </p>
   </div>` : '';
 
   document.getElementById('results').innerHTML =
     groupHtmlParts.join('') + annualHtml + esppInfoHtml;
+
+  bindTaxInputs();
 }
 
 // ─────────────────────────────────────────────────────────────
 // XTB rendering
 // ─────────────────────────────────────────────────────────────
 
-function renderXtbPositionsTable(positions, rates, currency) {
+function renderXtbPositionsTable(positions, rates, currency, includeFees = true) {
   const showPln = currency !== 'PLN';
 
   const rows = positions.map((p, i) => {
-    const costRate = xtbRate(rates, currency, p.costIso).rate;
-    const saleRate = xtbRate(rates, currency, p.saleIso).rate;
+    const costRate = rateFor(rates, currency, costTaxIso(p)).rate;
     return `<tr>
       <td class="num">${i + 1}</td>
       <td>${esc(p.instrument)}</td>
       <td>${esc(p.ticker)}</td>
       <td class="num">${fmt(p.volume, 3)}</td>
-      <td>${esc(formatDate(p.costIso))}</td>
+      <td>${fmtWithSettle(p.costIso, p.costSettleIso)}</td>
       ${showPln ? `<td class="num">${fmt(costRate, 4)}</td>` : ''}
-      <td class="num">${fmt(p.costValue)}</td>
-      ${showPln ? `<td class="num">${fmt(p.costValue * costRate)}</td>` : ''}
+      <td class="num">${fmt(posCostValue(p, includeFees))}</td>
+      ${showPln ? `<td class="num">${fmt(posCostPln(p, rates, currency, includeFees))}</td>` : ''}
       <td class="num">${fmt(p.revenueValue)}</td>
-      ${showPln ? `<td class="num">${fmt(p.revenueValue * saleRate)}</td>` : ''}
+      ${showPln ? `<td class="num">${fmt(posRevenuePln(p, rates, currency))}</td>` : ''}
     </tr>`;
   }).join('');
 
   const totVolume  = positions.reduce((s, p) => s + p.volume, 0);
-  const totCost    = positions.reduce((s, p) => s + p.costValue, 0);
+  const totCost    = positions.reduce((s, p) => s + posCostValue(p, includeFees), 0);
   const totRevenue = positions.reduce((s, p) => s + p.revenueValue, 0);
   const totCostPln = positions.reduce(
-    (s, p) => s + p.costValue * xtbRate(rates, currency, p.costIso).rate, 0);
+    (s, p) => s + posCostPln(p, rates, currency, includeFees), 0);
   const totRevenuePln = positions.reduce(
-    (s, p) => s + p.revenueValue * xtbRate(rates, currency, p.saleIso).rate, 0);
+    (s, p) => s + posRevenuePln(p, rates, currency), 0);
 
   return `<table class="transactions-table">
     <thead><tr>
@@ -885,23 +1128,29 @@ function renderXtbPositionsTable(positions, rates, currency) {
   </table>`;
 }
 
-function renderXtbSaleGroup(saleIso, positions, rates, currency) {
+function renderXtbSaleGroup(taxIso, positions, rates, currency, includeFees = true) {
   const showPln = currency !== 'PLN';
   const { rate: saleRate, effectiveDate: saleRateDate } =
-    xtbRate(rates, currency, saleIso);
+    xtbRate(rates, currency, taxIso);
 
   let revenue = 0, revenuePln = 0, cost = 0, costPln = 0;
   for (const p of positions) {
-    const sr = xtbRate(rates, currency, p.saleIso).rate;
-    const cr = xtbRate(rates, currency, p.costIso).rate;
     revenue += p.revenueValue;
-    revenuePln += p.revenueValue * sr;
-    cost += p.costValue;
-    costPln += p.costValue * cr;
+    revenuePln += posRevenuePln(p, rates, currency);
+    cost += posCostValue(p, includeFees);
+    costPln += posCostPln(p, rates, currency, includeFees);
   }
 
   const categories = [...new Set(positions.map(p => p.category).filter(Boolean))]
     .sort().join(', ') || '?';
+
+  const saleDates = [...new Set(positions.map(p => p.saleIso))].sort();
+  const saleDateRow = saleDates.length === 1 && saleDates[0] !== taxIso
+    ? `<div class="meta-row">
+        <span class="meta-label">Data transakcji sprzedaży:</span>
+        <span class="meta-value">${esc(formatDate(saleDates[0]))}</span>
+       </div>`
+    : '';
 
   const nbpSaleRow = showPln
     ? `<div class="meta-row">
@@ -913,9 +1162,10 @@ function renderXtbSaleGroup(saleIso, positions, rates, currency) {
   return `
   <div class="sale-group xtb">
     <div class="sale-header">
+      ${saleDateRow}
       <div class="meta-row">
-        <span class="meta-label">Data sprzedaży:</span>
-        <span class="meta-value">${esc(formatDate(saleIso))}</span>
+        <span class="meta-label">Data rozliczenia (przychód):</span>
+        <span class="meta-value">${esc(formatDate(taxIso))}</span>
       </div>
       <div class="meta-row">
         <span class="meta-label">Typ:</span>
@@ -931,7 +1181,7 @@ function renderXtbSaleGroup(saleIso, positions, rates, currency) {
     </div>
 
     <div class="table-wrap">
-      ${renderXtbPositionsTable(positions, rates, currency)}
+      ${renderXtbPositionsTable(positions, rates, currency, includeFees)}
     </div>
 
     <div class="group-summary">
@@ -950,7 +1200,7 @@ function renderXtbSaleGroup(saleIso, positions, rates, currency) {
             <td>Koszty uzyskania</td>
             <td class="num">${fmt(cost)}</td>
             ${showPln ? `<td class="num">${fmt(costPln)}</td>` : ''}
-            <td class="note">(kursy NBP z dni poprzedzających zakup)</td>
+            <td class="note">(kursy NBP z dni poprzedzających rozliczenie zakupu${includeFees ? '; prowizja sprzedaży — rozliczenie sprzedaży' : ''})</td>
           </tr>
           <tr class="taxable-row">
             <td><strong>Do opodatkowania</strong></td>
@@ -964,13 +1214,78 @@ function renderXtbSaleGroup(saleIso, positions, rates, currency) {
   </div>`;
 }
 
+/**
+ * Wiersze deklaracji PIT-38 wspólne dla wszystkich przepływów:
+ * odliczenie strat z lat ubiegłych (art. 9 ust. 2 ustawy o PIT) oraz
+ * podstawa i podatek zaokrąglone do pełnych złotych (art. 63 § 1
+ * Ordynacji podatkowej). Pola z data-role przeliczają się na żywo
+ * po wpisaniu straty (bindTaxInputs).
+ */
+function taxRowsHtml(taxablePln, valueColspan) {
+  const t = taxFromBase(taxablePln);
+  return `
+    <tr class="loss-row">
+      <td>Odliczenie strat z lat ubiegłych
+        <div class="note">art. 9 ust. 2 ustawy o PIT: do 50% kwoty straty rocznie,
+          nie więcej niż dochód roku, maks. przez 5 kolejnych lat</div></td>
+      <td colspan="${valueColspan}">
+        <input type="number" class="loss-input" min="0" step="0.01"
+               data-taxable="${fmt(taxablePln, 4)}" placeholder="0,00"> PLN
+        <div class="note" data-role="loss-note"></div>
+      </td>
+    </tr>
+    <tr class="highlight-row">
+      <td>Podstawa obliczenia podatku
+        <div class="note">zaokrąglona do pełnych złotych (art. 63 § 1)</div></td>
+      <td class="num" colspan="${valueColspan}" data-role="base">
+        <strong>${fmt(t.base)} PLN</strong></td>
+    </tr>
+    <tr class="tax-final-row">
+      <td>Podatek (19%)</td>
+      <td class="num tax-amount" colspan="${valueColspan}" data-role="tax">${fmt(t.tax)} PLN</td>
+    </tr>`;
+}
+
+/**
+ * Live recalculation after the taxpayer enters losses carried forward
+ * from previous years. DOM-dependent — a no-op outside the browser.
+ */
+function bindTaxInputs(root) {
+  const scope = root || (typeof document !== 'undefined' ? document : null);
+  if (!scope || typeof scope.querySelectorAll !== 'function') return;
+  scope.querySelectorAll('.loss-input').forEach(input => {
+    input.addEventListener('input', () => updateTaxRow(input));
+  });
+}
+
+function updateTaxRow(input) {
+  const table = input.closest ? input.closest('table') : null;
+  if (!table || typeof table.querySelector !== 'function') return;
+  const taxable = parseFloat(input.dataset.taxable) || 0;
+  const wanted = Math.max(0, parseAmount(input.value));
+  const { deduction, base, tax } = taxFromBase(taxable, wanted);
+
+  const baseCell = table.querySelector('[data-role=base]');
+  const taxCell = table.querySelector('[data-role=tax]');
+  const noteCell = table.querySelector('[data-role=loss-note]');
+  if (baseCell) baseCell.innerHTML = `<strong>${fmt(base)} PLN</strong>`;
+  if (taxCell) taxCell.textContent = `${fmt(tax)} PLN`;
+  if (noteCell) {
+    noteCell.textContent = wanted > deduction + 0.005
+      ? `Odliczono ${fmt(deduction)} PLN — odliczenie nie może przekroczyć dochodu roku.`
+      : '';
+  }
+}
+
 function renderXtbAnnualSummaries(years, currency) {
   const showPln = currency !== 'PLN';
+  const valueColspan = showPln ? 3 : 2;
 
   return years.map(y => {
     const lossRow = y.taxablePln <= 0
       ? `<tr><td colspan="${showPln ? 4 : 3}" class="note">
-           Strata w tym roku — nie powstaje obowiązek podatkowy.
+           Strata w tym roku — nie powstaje obowiązek podatkowy. Możesz ją
+           odnieść na lata kolejne (art. 9 ust. 2 ustawy o PIT).
          </td></tr>`
       : '';
 
@@ -998,14 +1313,14 @@ function renderXtbAnnualSummaries(years, currency) {
           <tr class="highlight-row">
             <td>Przychód łączny</td>
             <td class="num">${fmt(y.revenue)}</td>
-            ${showPln ? `<td class="num">${fmt(y.revenuePln)}</td>` : ''}
-            <td class="note">← poz. 22 PIT-38</td>
+            ${showPln ? `<td class="num">${fmt(roundPln(y.revenuePln))}</td>` : ''}
+            <td class="note">← poz. 22 PIT-38 (do pełnych zł)</td>
           </tr>
           <tr class="highlight-row">
             <td>Koszty łączne</td>
             <td class="num">${fmt(y.cost)}</td>
-            ${showPln ? `<td class="num">${fmt(y.costPln)}</td>` : ''}
-            <td class="note">← poz. 23 PIT-38</td>
+            ${showPln ? `<td class="num">${fmt(roundPln(y.costPln))}</td>` : ''}
+            <td class="note">← poz. 23 PIT-38 (do pełnych zł)</td>
           </tr>
           <tr class="highlight-row">
             <td>Do opodatkowania</td>
@@ -1014,12 +1329,7 @@ function renderXtbAnnualSummaries(years, currency) {
             <td class="note">← poz. 29 PIT-ZG</td>
           </tr>
           ${lossRow}
-          <tr class="tax-final-row">
-            <td>Podatek (19%)</td>
-            <td></td>
-            ${showPln ? '<td></td>' : ''}
-            <td class="num tax-amount">${fmt(y.taxPln)} PLN</td>
-          </tr>
+          ${taxRowsHtml(y.taxablePln, valueColspan)}
         </tbody>
       </table>
     </div>`;
@@ -1074,22 +1384,44 @@ function renderXtbInterestInfo(interestOps, interestTaxOps, rates, currency) {
   </div>`;
 }
 
-function renderXtbResults(report, rates) {
+function renderXtbResults(report, rates, includeFees = true) {
   const { currency, positions, interestOps, interestTaxOps } = report;
   const groups = xtbGroupBySaleDate(positions);
 
+  const totalFees = positions.reduce((s, p) => s + posFees(p), 0);
+  const feesHtml = totalFees > 0 ? `
+  <div class="fees-toggle">
+    <label>
+      <input type="checkbox" id="xtbFeesToggle" ${includeFees ? 'checked' : ''}>
+      Uwzględnij prowizje i opłaty z arkusza (Commission, Swap, Taxes):
+      <strong>${fmt(totalFees)} ${esc(currency)}</strong>
+    </label>
+    <p class="note">Opłaty są doliczane do kosztów uzyskania i dzielone po równo na obie
+      nogi transakcji (arkusz nie rozdziela ich na otwarcie/zamknięcie). Odznacz, jeśli
+      w Twoim raporcie Purchase Value / Sale Value zawierają już prowizję.</p>
+  </div>` : '';
+
   const groupHtml = [...groups.entries()]
-    .map(([saleIso, ps]) => renderXtbSaleGroup(saleIso, ps, rates, currency))
+    .map(([taxIso, ps]) =>
+      renderXtbSaleGroup(taxIso, ps, rates, currency, includeFees))
     .join('');
 
   const annualHtml = renderXtbAnnualSummaries(
-    xtbYearSummaries(positions, rates, currency), currency);
+    xtbYearSummaries(positions, rates, currency, includeFees), currency);
 
   const interestHtml = renderXtbInterestInfo(
     interestOps, interestTaxOps, rates, currency);
 
   document.getElementById('results').innerHTML =
-    groupHtml + annualHtml + interestHtml;
+    feesHtml + groupHtml + annualHtml + interestHtml;
+
+  bindTaxInputs();
+
+  const toggle = document.getElementById('xtbFeesToggle');
+  if (toggle && typeof toggle.addEventListener === 'function') {
+    toggle.addEventListener('change', () =>
+      renderXtbResults(report, rates, toggle.checked));
+  }
 
   return groups;
 }
@@ -1169,14 +1501,15 @@ function normCurrency(val) {
 /**
  * Match trade legs into closed positions using FIFO per instrument.
  * Each leg: { instrument, ticker, category, currency, iso, ts, qty
- * (signed: +buy / -sell), value (abs gross amount in currency), fee }.
+ * (signed: +buy / -sell), value (abs gross amount in currency), fee,
+ * settleIso (optional explicit settlement date — IBKR "Settle Date") }.
  *
  * Returns positions in the same model shape as the XTB report:
  *   costValue / costIso    — purchase leg (koszt uzyskania),
- *   revenueValue / saleIso — sale leg (przychód).
- * Buy fees are added to the cost; sell fees are added to the cost of the
- * matched position as well (koszty związane ze zbyciem). Legs left open
- * at the end are ignored — they are not taxable events yet.
+ *   revenueValue / saleIso — sale leg (przychód),
+ *   buyFeeValue            — prowizja nogi zakupu (kurs z dnia zakupu),
+ *   saleFeeValue           — prowizja nogi sprzedaży (kurs z dnia sprzedaży).
+ * Legs left open at the end are ignored — they are not taxable events yet.
  */
 function matchLegsFifo(legs) {
   const byKey = new Map();
@@ -1198,8 +1531,8 @@ function matchLegsFifo(legs) {
 
 function matchInstrumentLegs(legs) {
   const positions = [];
-  const longLots = [];  // open buys:  { iso, qty, perShare, feePerShare }
-  const shortLots = []; // open shorts: { iso, qty, perShare, feePerShare }
+  const longLots = [];  // open buys:  { iso, settleIso, qty, perShare, feePerShare }
+  const shortLots = []; // open shorts: { iso, settleIso, qty, perShare, feePerShare }
   const EPS = 1e-9;
 
   for (const leg of legs) {
@@ -1207,6 +1540,7 @@ function matchInstrumentLegs(legs) {
     if (qty <= EPS) continue;
     const perShare = leg.value / qty;
     const feePerShare = (leg.fee || 0) / qty;
+    const settleIso = leg.settleIso || null;
     const base = {
       instrument: leg.instrument, ticker: leg.ticker,
       category: leg.category, currency: leg.currency,
@@ -1222,15 +1556,21 @@ function matchInstrumentLegs(legs) {
           type: 'SELL', // short position: the sale happened first
           volume: take,
           saleIso: lot.iso,
+          saleSettleIso: lot.settleIso,
           revenueValue: lot.perShare * take,
           costIso: leg.iso,
-          costValue: perShare * take + feePerShare * take + lot.feePerShare * take,
+          costSettleIso: settleIso,
+          costValue: perShare * take,
+          buyFeeValue: feePerShare * take,
+          saleFeeValue: lot.feePerShare * take,
         });
         lot.qty -= take;
         qty -= take;
         if (lot.qty <= EPS) shortLots.shift();
       }
-      if (qty > EPS) longLots.push({ iso: leg.iso, qty, perShare, feePerShare });
+      if (qty > EPS) {
+        longLots.push({ iso: leg.iso, settleIso, qty, perShare, feePerShare });
+      }
     } else {
       // Sell: close long lots first (FIFO), the rest becomes a short lot.
       while (qty > EPS && longLots.length) {
@@ -1241,19 +1581,27 @@ function matchInstrumentLegs(legs) {
           type: 'BUY', // long position: bought first, sold now
           volume: take,
           saleIso: leg.iso,
+          saleSettleIso: settleIso,
           revenueValue: perShare * take,
           costIso: lot.iso,
-          costValue: lot.perShare * take + lot.feePerShare * take + feePerShare * take,
+          costSettleIso: lot.settleIso,
+          costValue: lot.perShare * take,
+          buyFeeValue: lot.feePerShare * take,
+          saleFeeValue: feePerShare * take,
         });
         lot.qty -= take;
         qty -= take;
         if (lot.qty <= EPS) longLots.shift();
       }
-      if (qty > EPS) shortLots.push({ iso: leg.iso, qty, perShare, feePerShare });
+      if (qty > EPS) {
+        shortLots.push({ iso: leg.iso, settleIso, qty, perShare, feePerShare });
+      }
     }
   }
 
-  for (const p of positions) p.profit = p.revenueValue - p.costValue;
+  for (const p of positions) {
+    p.profit = p.revenueValue - posCostValue(p);
+  }
   return positions;
 }
 
@@ -1319,6 +1667,9 @@ function readIbkrRows(rows) {
         currency: normCurrency(rec['Currency'] ?? 'USD'),
         iso,
         ts: parseTimeAny(rec['Date/Time']),
+        // IBKR reports the settlement date explicitly — it wins over the
+        // T+2/T+1 setting (art. 17 ust. 1ab pkt 1 ustawy o PIT).
+        settleIso: parseDateAny(rec['Settle Date']) || null,
         qty: sign * Math.abs(qty),
         value: Math.abs(qty) * price,
         fee,
@@ -1736,21 +2087,27 @@ async function fetchNbpRatesMulti(entries, onProgress) {
 /**
  * Per-tax-year summary for multi-currency positions: PLN totals for
  * PIT-38 plus per-currency subtotals. Each side is converted at the NBP
- * rate of its own transaction date.
+ * rate of its own tax date (revenue — sale settlement date, cost —
+ * purchase settlement date, sale-leg fee — sale rate). Podstawa i podatek
+ * są zaokrąglone do pełnych złotych (art. 63 § 1 Ordynacji podatkowej).
  */
-function brokerYearSummaries(positions, rates) {
+function brokerYearSummaries(positions, rates, includeFees = true) {
   const byYear = new Map();
   for (const p of positions) {
-    const year = p.saleIso.slice(0, 4);
+    const year = saleTaxIso(p).slice(0, 4);
     if (!byYear.has(year)) {
-      byYear.set(year, { year, revenuePln: 0, costPln: 0, byCurrency: new Map() });
+      byYear.set(year, {
+        year, revenuePln: 0, costPln: 0, feesPln: 0, byCurrency: new Map(),
+      });
     }
     const y = byYear.get(year);
-    y.revenuePln += p.revenueValue * rateFor(rates, p.currency, p.saleIso).rate;
-    y.costPln += p.costValue * rateFor(rates, p.currency, p.costIso).rate;
+    y.revenuePln += posRevenuePln(p, rates);
+    y.costPln += posCostPln(p, rates, p.currency, includeFees);
+    y.feesPln += (p.buyFeeValue || 0) * rateFor(rates, p.currency, costTaxIso(p)).rate
+      + (p.saleFeeValue || 0) * rateFor(rates, p.currency, saleTaxIso(p)).rate;
     const c = y.byCurrency.get(p.currency) ?? { revenue: 0, cost: 0 };
     c.revenue += p.revenueValue;
-    c.cost += p.costValue;
+    c.cost += posCostValue(p, includeFees);
     y.byCurrency.set(p.currency, c);
   }
 
@@ -1758,10 +2115,12 @@ function brokerYearSummaries(positions, rates) {
     .sort((a, b) => a.year.localeCompare(b.year))
     .map(y => {
       const taxablePln = y.revenuePln - y.costPln;
+      const t = taxFromBase(taxablePln);
       return {
         ...y,
         taxablePln,
-        taxPln: Math.round(Math.max(0, taxablePln) * 0.19 * 100) / 100,
+        basePln: t.base,
+        taxPln: t.tax,
       };
     });
 }
@@ -1772,7 +2131,7 @@ function brokerCurrencyTotals(positions) {
   for (const p of positions) {
     const c = totals.get(p.currency) ?? { revenue: 0, cost: 0 };
     c.revenue += p.revenueValue;
-    c.cost += p.costValue;
+    c.cost += posCostValue(p);
     totals.set(p.currency, c);
   }
   return totals;
@@ -1780,28 +2139,24 @@ function brokerCurrencyTotals(positions) {
 
 function renderBrokerPositionsTable(positions, rates) {
   const rows = positions.map((p, i) => {
-    const costRate = rateFor(rates, p.currency, p.costIso).rate;
-    const saleRate = rateFor(rates, p.currency, p.saleIso).rate;
     return `<tr>
       <td class="num">${i + 1}</td>
       <td>${esc(p.instrument)}</td>
       <td>${esc(p.ticker)}</td>
       <td class="num">${fmt(p.volume, 3)}</td>
       <td>${esc(p.currency)}</td>
-      <td>${esc(formatDate(p.costIso))}</td>
-      <td class="num">${fmt(p.costValue)}</td>
-      <td class="num">${fmt(p.costValue * costRate)}</td>
-      <td>${esc(formatDate(p.saleIso))}</td>
+      <td>${fmtWithSettle(p.costIso, p.costSettleIso)}</td>
+      <td class="num">${fmt(posCostValue(p))}</td>
+      <td class="num">${fmt(posCostPln(p, rates))}</td>
+      <td>${fmtWithSettle(p.saleIso, p.saleSettleIso)}</td>
       <td class="num">${fmt(p.revenueValue)}</td>
-      <td class="num">${fmt(p.revenueValue * saleRate)}</td>
+      <td class="num">${fmt(posRevenuePln(p, rates))}</td>
     </tr>`;
   }).join('');
 
   const totVolume = positions.reduce((s, p) => s + p.volume, 0);
-  const totCostPln = positions.reduce(
-    (s, p) => s + p.costValue * rateFor(rates, p.currency, p.costIso).rate, 0);
-  const totRevenuePln = positions.reduce(
-    (s, p) => s + p.revenueValue * rateFor(rates, p.currency, p.saleIso).rate, 0);
+  const totCostPln = positions.reduce((s, p) => s + posCostPln(p, rates), 0);
+  const totRevenuePln = positions.reduce((s, p) => s + posRevenuePln(p, rates), 0);
 
   return `<table class="transactions-table">
     <thead><tr>
@@ -1835,19 +2190,27 @@ function brokerCurCells(totals, field, plnValue) {
     `<td class="num">${fmt(plnValue)}</td>`;
 }
 
-function renderBrokerSaleGroup(saleIso, positions, rates) {
+function renderBrokerSaleGroup(taxIso, positions, rates) {
   const totals = brokerCurrencyTotals(positions);
   const { rate: saleRate, effectiveDate: saleRateDate } =
-    rateFor(rates, positions[0].currency, saleIso);
+    rateFor(rates, positions[0].currency, taxIso);
 
   let revenuePln = 0, costPln = 0;
   for (const p of positions) {
-    revenuePln += p.revenueValue * rateFor(rates, p.currency, p.saleIso).rate;
-    costPln += p.costValue * rateFor(rates, p.currency, p.costIso).rate;
+    revenuePln += posRevenuePln(p, rates);
+    costPln += posCostPln(p, rates);
   }
 
   const categories = [...new Set(positions.map(p => p.category).filter(Boolean))]
     .sort().join(', ') || '?';
+
+  const saleDates = [...new Set(positions.map(p => p.saleIso))].sort();
+  const saleDateRow = saleDates.length === 1 && saleDates[0] !== taxIso
+    ? `<div class="meta-row">
+        <span class="meta-label">Data transakcji sprzedaży:</span>
+        <span class="meta-value">${esc(formatDate(saleDates[0]))}</span>
+       </div>`
+    : '';
 
   const singleCur = totals.size === 1 ? positions[0].currency : null;
   const nbpSaleRow = singleCur && singleCur !== 'PLN'
@@ -1860,9 +2223,10 @@ function renderBrokerSaleGroup(saleIso, positions, rates) {
   return `
   <div class="sale-group xtb">
     <div class="sale-header">
+      ${saleDateRow}
       <div class="meta-row">
-        <span class="meta-label">Data sprzedaży:</span>
-        <span class="meta-value">${esc(formatDate(saleIso))}</span>
+        <span class="meta-label">Data rozliczenia (przychód):</span>
+        <span class="meta-value">${esc(formatDate(taxIso))}</span>
       </div>
       <div class="meta-row">
         <span class="meta-label">Typ:</span>
@@ -1895,7 +2259,7 @@ function renderBrokerSaleGroup(saleIso, positions, rates) {
           <tr>
             <td>Koszty uzyskania</td>
             ${brokerCurCells(totals, 'cost', costPln)}
-            <td class="note">(kursy NBP z dni poprzedzających zakup)</td>
+            <td class="note">(kursy NBP z dni poprzedzających rozliczenie zakupu; prowizja sprzedaży — rozliczenie sprzedaży)</td>
           </tr>
           <tr class="taxable-row">
             <td><strong>Do opodatkowania</strong></td>
@@ -1915,9 +2279,11 @@ function renderBrokerAnnualSummaries(years) {
   return years.map(y => {
     const totals = y.byCurrency;
     const curs = [...totals.keys()].sort();
+    const valueColspan = curs.length + 2;
     const lossRow = y.taxablePln <= 0
-      ? `<tr><td colspan="${curs.length + 2}" class="note">
-           Strata w tym roku — nie powstaje obowiązek podatkowy.
+      ? `<tr><td colspan="${valueColspan}" class="note">
+           Strata w tym roku — nie powstaje obowiązek podatkowy. Możesz ją
+           odnieść na lata kolejne (art. 9 ust. 2 ustawy o PIT).
          </td></tr>`
       : '';
 
@@ -1939,16 +2305,16 @@ function renderBrokerAnnualSummaries(years) {
             ${brokerCurCells(totals, 'cost', y.costPln)}
             <td></td>
           </tr>
-          <tr class="separator-row"><td colspan="${curs.length + 2}"></td></tr>
+          <tr class="separator-row"><td colspan="${valueColspan}"></td></tr>
           <tr class="highlight-row">
             <td>Przychód łączny</td>
-            ${brokerCurCells(totals, 'revenue', y.revenuePln)}
-            <td class="note">← poz. 22 PIT-38</td>
+            ${brokerCurCells(totals, 'revenue', roundPln(y.revenuePln))}
+            <td class="note">← poz. 22 PIT-38 (do pełnych zł)</td>
           </tr>
           <tr class="highlight-row">
             <td>Koszty łączne</td>
-            ${brokerCurCells(totals, 'cost', y.costPln)}
-            <td class="note">← poz. 23 PIT-38</td>
+            ${brokerCurCells(totals, 'cost', roundPln(y.costPln))}
+            <td class="note">← poz. 23 PIT-38 (do pełnych zł)</td>
           </tr>
           <tr class="highlight-row">
             <td>Do opodatkowania</td>
@@ -1959,16 +2325,27 @@ function renderBrokerAnnualSummaries(years) {
             <td class="note">← poz. 29 PIT-ZG</td>
           </tr>
           ${lossRow}
-          <tr class="tax-final-row">
-            <td>Podatek (19%)</td>
-            ${curs.map(() => '<td></td>').join('')}
-            <td class="num tax-amount">${fmt(y.taxPln)} PLN</td>
-            <td></td>
-          </tr>
+          ${taxRowsHtml(y.taxablePln, valueColspan)}
         </tbody>
       </table>
     </div>`;
   }).join('');
+}
+
+/**
+ * Dividends, withholding tax and the Polish tax top-up ("dopłata").
+ * Podatek należny: 19% od przychodu (kwota brutto dywidendy). Podatek
+ * zapłacony za granicą odlicza się tylko do wysokości podatku należnego
+ * (art. 30a ust. 5 i 9 ustawy o PIT) — przy stawce niższej niż 19%
+ * (np. 15% w USA) powstaje różnica do dopłaty. Podstawy i podatki
+ * zaokrągla się do pełnych groszy w górę (art. 63 § 1a Ordynacji
+ * podatkowej).
+ */
+function dividendTopUp(dividendsPln, whtPln) {
+  const base = roundUpGrosze(dividendsPln);
+  const due = roundUpGrosze(base * TAX_RATE);
+  const topUp = roundUpGrosze(Math.max(0, due - whtPln));
+  return { base, due, wht: whtPln, topUp };
 }
 
 function renderBrokerIncomeInfo(dividendOps, dividendTaxOps, interestOps, rates) {
@@ -1995,30 +2372,48 @@ function renderBrokerIncomeInfo(dividendOps, dividendTaxOps, interestOps, rates)
   dividendTaxOps.forEach(op => add(op, 'tax'));
   interestOps.forEach(op => add(op, 'interest'));
 
+  let totalTopUp = 0;
   const rows = [...byYear.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([year, y]) => `<tr>
-      <td>${esc(year)}</td>
-      <td class="num">${fmt(y.dividendsPln)}</td>
-      <td class="num">${fmt(y.taxPln)}</td>
-      <td class="num">${fmt(y.interestPln)}</td>
-    </tr>`).join('');
+    .map(([year, y]) => {
+      const t = dividendTopUp(y.dividendsPln, y.taxPln);
+      totalTopUp += t.topUp;
+      return `<tr>
+        <td>${esc(year)}</td>
+        <td class="num">${fmt(y.dividendsPln)}</td>
+        <td class="num">${fmt(t.due)}</td>
+        <td class="num">${fmt(y.taxPln)}</td>
+        <td class="num"><strong>${fmt(t.topUp)}</strong></td>
+        <td class="num">${fmt(y.interestPln)}</td>
+      </tr>`;
+    }).join('');
 
   return `
   <div class="xtb-info">
-    <p>ℹ️ Przychody pasywne
-       <span class="muted-text">(informacyjnie — nieujęte w rozliczeniu powyżej)</span></p>
+    <p>ℹ️ Przychody pasywne</p>
     <table class="summary-subtable">
       <thead>
         <tr>
-          <th>Rok</th><th>Dywidendy brutto PLN</th>
-          <th>Podatek pobrany PLN</th><th>Odsetki PLN</th>
+          <th>Rok</th><th>Dywidendy brutto PLN</th><th>Podatek należny (19%) PLN</th>
+          <th>Podatek u źródła PLN</th><th>Do dopłaty PLN</th><th>Odsetki PLN</th>
         </tr>
       </thead>
       <tbody>${rows}</tbody>
+      <tfoot>
+        <tr>
+          <td><strong>Razem</strong></td>
+          <td></td><td></td><td></td>
+          <td class="num"><strong>${fmt(totalTopUp)} PLN</strong></td>
+          <td></td>
+        </tr>
+      </tfoot>
     </table>
-    <p class="note">Dywidendy podlegają odrębnemu opodatkowaniu 19%
-      (zryczałtowany podatek dochodowy) i nie są uwzględnione w rozliczeniu powyżej.</p>
+    <p class="note">Dywidendy opodatkowane są 19% zryczałtowanym podatkiem (art. 30a
+      ust. 1 pkt 1 ustawy o PIT) i wykazywane w PIT-38 wraz z PIT/ZG. Podatek zapłacony
+      za granicą odlicza się do wysokości podatku należnego, więc przy stawce niższej
+      niż 19% (np. 15% w USA) powstaje dopłata pokazana powyżej. Kwoty zaokrąglone do
+      pełnych groszy w górę (art. 63 § 1a Ordynacji podatkowej). Odsetki od wolnych
+      środków rozlicza zwykle sam broker (informacyjnie).</p>
   </div>`;
 }
 
@@ -2027,7 +2422,7 @@ function renderBrokerResults(report, rates) {
   const groups = xtbGroupBySaleDate(positions);
 
   const groupHtml = [...groups.entries()]
-    .map(([saleIso, ps]) => renderBrokerSaleGroup(saleIso, ps, rates))
+    .map(([taxIso, ps]) => renderBrokerSaleGroup(taxIso, ps, rates))
     .join('');
 
   const annualHtml = renderBrokerAnnualSummaries(
@@ -2039,11 +2434,14 @@ function renderBrokerResults(report, rates) {
   document.getElementById('results').innerHTML =
     groupHtml + annualHtml + incomeHtml;
 
+  bindTaxInputs();
+
   return groups;
 }
 
 /** Full processing flow for one of the multi-broker reports. */
 async function processBrokerFile(file, report, brokerLabel) {
+  applySettlementMode(brokerLabel);
   const { positions, dividendOps, dividendTaxOps, interestOps } = report;
 
   if (!positions || positions.length === 0) {
@@ -2054,11 +2452,11 @@ async function processBrokerFile(file, report, brokerLabel) {
     return;
   }
 
-  // Collect all (date, currency) pairs that need NBP rates.
+  // Collect all (tax date, currency) pairs that need NBP rates.
   const rateEntries = [];
   for (const p of positions) {
-    rateEntries.push({ iso: p.saleIso, currency: p.currency });
-    rateEntries.push({ iso: p.costIso, currency: p.currency });
+    rateEntries.push({ iso: saleTaxIso(p), currency: p.currency });
+    rateEntries.push({ iso: costTaxIso(p), currency: p.currency });
   }
   for (const op of [...(dividendOps ?? []), ...(dividendTaxOps ?? []), ...(interestOps ?? [])]) {
     if (op.iso) rateEntries.push({ iso: op.iso, currency: op.currency });
@@ -2081,7 +2479,7 @@ async function processBrokerFile(file, report, brokerLabel) {
           div.className = 'nbp-log-entry';
           div.textContent =
             `Kurs NBP ${cur}/PLN na ${effectiveDate}: ${fmt(rate, 4)}` +
-            ` (dla daty ${formatDate(iso)})`;
+            ` (rozliczenie ${formatDate(iso)})`;
           nbpLog.appendChild(div);
         },
       );
@@ -2110,7 +2508,28 @@ async function processBrokerFile(file, report, brokerLabel) {
 // App state & event handling
 // ─────────────────────────────────────────────────────────────
 
+// Ostatnio wczytany plik — pozwala przeliczyć wyniki po zmianie
+// ustawienia dnia rozliczenia bez ponownego wskazywania pliku.
+let lastFile = null;
+
+/**
+ * Apply the settlement mode chosen in the UI. 'auto' picks T+1 for
+ * E*TRADE (US stock plans) and T+2 for the remaining brokers; explicit
+ * settlement dates from a report (IBKR) still win per transaction.
+ */
+function applySettlementMode(reportKind) {
+  const select = typeof document !== 'undefined'
+    ? document.getElementById('settlementMode')
+    : null;
+  const selected = select && select.value ? select.value : 'auto';
+  const mode = selected === 'auto'
+    ? (reportKind === 'E*TRADE' ? 'T1' : 'T2')
+    : selected;
+  setSettlementMode(mode);
+}
+
 function resetApp() {
+  lastFile = null;
   document.getElementById('uploadSection').classList.remove('hidden');
   document.getElementById('loadingSection').classList.add('hidden');
   document.getElementById('errorSection').classList.add('hidden');
@@ -2128,6 +2547,7 @@ function showError(msg) {
 
 /** Full processing flow for an XTB account statement. */
 async function processXtbFile(file, arrayBuffer) {
+  applySettlementMode('XTB');
   let report;
   try {
     report = readXtbReport(arrayBuffer, file.name);
@@ -2146,10 +2566,10 @@ async function processXtbFile(file, arrayBuffer) {
     return;
   }
 
-  // Collect all ISO dates that need NBP rates
+  // Collect all tax dates (settlement) that need NBP rates
   const allIsoDates = [];
   for (const p of positions) {
-    allIsoDates.push(p.saleIso, p.costIso);
+    allIsoDates.push(saleTaxIso(p), costTaxIso(p));
   }
   for (const op of [...interestOps, ...interestTaxOps]) {
     if (op.iso) allIsoDates.push(op.iso);
@@ -2170,7 +2590,7 @@ async function processXtbFile(file, arrayBuffer) {
           div.className = 'nbp-log-entry';
           div.textContent =
             `Kurs NBP ${currency}/PLN na ${effectiveDate}: ${fmt(rate, 4)}` +
-            ` (dla daty ${formatDate(iso)})`;
+            ` (rozliczenie ${formatDate(iso)})`;
           nbpLog.appendChild(div);
         },
         currency,
@@ -2203,6 +2623,8 @@ async function processFile(file) {
       '(raport brokera: E*TRADE, XTB, IBKR, Trading 212, Revolut lub eToro).');
     return;
   }
+
+  lastFile = file;
 
   document.getElementById('uploadSection').classList.add('hidden');
   document.getElementById('loadingSection').classList.remove('hidden');
@@ -2278,11 +2700,12 @@ async function processFile(file) {
     return;
   }
 
-  // Collect all ISO dates that need NBP rates
+  // Collect all tax dates (settlement) that need NBP rates
+  applySettlementMode('E*TRADE');
   const allIsoDates = [];
   for (const t of transactions) {
     const saleIso = parseDateToIso(t['Date Sold']);
-    if (saleIso) allIsoDates.push(saleIso);
+    if (saleIso) allIsoDates.push(settlementDate(saleIso));
 
     if (
       t['Plan Type'] === 'ESPP' &&
@@ -2290,7 +2713,7 @@ async function processFile(file) {
       t['Purchase Date'] !== '--'
     ) {
       const purchaseIso = parseDateToIso(t['Purchase Date']);
-      if (purchaseIso) allIsoDates.push(purchaseIso);
+      if (purchaseIso) allIsoDates.push(settlementDate(purchaseIso));
     }
   }
 
@@ -2306,7 +2729,7 @@ async function processFile(file) {
       div.className = 'nbp-log-entry';
       div.textContent =
         `Kurs NBP USD/PLN na ${effectiveDate}: ${fmt(rate, 4)}` +
-        ` (dla daty ${formatDate(iso)})`;
+        ` (rozliczenie ${formatDate(iso)})`;
       nbpLog.appendChild(div);
     });
   } catch (err) {
@@ -2360,6 +2783,18 @@ document.addEventListener('DOMContentLoaded', () => {
     if (e.target === fileInput || e.target.closest('label[for="fileInput"]')) return;
     fileInput.click();
   });
+
+  // Zmiana dnia rozliczenia transakcji przelicza ostatnio wczytany plik.
+  const settlementSelect = document.getElementById('settlementMode');
+  if (settlementSelect) {
+    settlementSelect.addEventListener('change', () => {
+      if (!lastFile) return;
+      document.getElementById('loadingSection').classList.remove('hidden');
+      document.getElementById('errorSection').classList.add('hidden');
+      document.getElementById('resultsSection').classList.add('hidden');
+      processFile(lastFile);
+    });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────

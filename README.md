@@ -14,15 +14,25 @@ Jedyne zapytania sieciowe to pobranie kursów walut z publicznego API NBP.
 
 ## Funkcje
 
+- **Dzień rozliczenia zamiast daty transakcji** (przełącznik przy wgrywaniu pliku):
+  przychód powstaje w dniu przeniesienia własności — art. 17 ust. 1ab pkt 1 ustawy
+  o PIT w związku z art. 7 ust. 2 ustawy o obrocie instrumentami finansowymi
+  (rozliczenie T+2 na rynku UE, T+1 na rynku USA). Sprzedaż z końca grudnia
+  rozliczona w styczniu wchodzi na następny rok podatkowy. Raporty podające datę
+  rozliczenia (IBKR — kolumna `Settle Date`) używają jej wprost; można też wymusić
+  samą datę transakcji.
 - **E\*TRADE** — raport *Gains & Losses* (`.xlsx`):
   - sprzedaż **RSU**: przychód = Total Proceeds, koszt = 0
-  - sprzedaż **ESPP**: koszt = Acquisition Cost, przeliczony po kursie NBP z dnia zakupu
-    (przychód — po kursie z dnia sprzedaży)
-  - podsumowanie transakcji, suma główna i podatek 19%, zysk ESPP po opodatkowaniu
+  - sprzedaż **ESPP**: koszt = Acquisition Cost, przeliczony po kursie NBP z dnia
+    rozliczenia zakupu (przychód — z dnia rozliczenia sprzedaży)
+  - podsumowanie per rok podatkowy, podatek 19%, zysk ESPP po opodatkowaniu
   - opłata za przelew ($20) pokazana informacyjnie (nie pomniejsza podstawy opodatkowania)
 - **XTB** — wyciąg konta (`.xlsx`):
   - pozycje zamknięte (long i short), operacje gotówkowe, pozycje otwarte
   - automatyczne wykrywanie waluty konta (PLN — bez przeliczania)
+  - prowizje i opłaty (kolumny `Commission`, `Swap`, `Taxes`) doliczane do kosztów
+    z przełącznikiem „uwzględnij" (dla raportów, w których Purchase/Sale Value
+    zawierają już prowizję)
   - odsetki od wolnych środków (XTB pobrał już 19% podatku — pokazane informacyjnie)
   - **podsumowanie per rok podatkowy**: przychód / koszt / podatek 19%
 - **Interactive Brokers** (a także Lynx, Mexem, CapTrader — ten sam format) —
@@ -42,11 +52,20 @@ Jedyne zapytania sieciowe to pobranie kursów walut z publicznego API NBP.
   (IBKR, Trading 212, Revolut): transakcje łączone są FIFO per instrument,
   z uwzględnieniem godzin (kupno i sprzedaż tego samego dnia)
 - **Kursy NBP** — tabela A, automatycznie, bez klucza API:
-  - kurs z dnia poprzedzającego transakcję (w weekendy/święta — ostatni opublikowany,
-    z wyszukiwaniem do 7 dni wstecz)
+  - kurs z ostatniego dnia roboczego poprzedzającego dzień rozliczenia
+    (art. 11a ustawy o PIT), z wyszukiwaniem do 7 dni wstecz
   - zapytania zakresowe (chunki co 365 dni) — brak błędów API przy plikach z wieloma datami
   - wiele walut naraz (np. IBKR) — kursy pobierane osobno dla USD, EUR, GBP…
   - podgląd logu pobieranych kursów w trakcie przeliczania
+- **Zasady podatkowe** (art. 63 Ordynacji podatkowej, art. 9 i 11a ustawy o PIT):
+  - prowizja zakupu idzie kursem z dnia rozliczenia zakupu, a prowizja sprzedaży —
+    kursem z dnia rozliczenia sprzedaży (koszt ponoszony przy zbyciu)
+  - podstawa obliczenia podatku i podatek zaokrąglone do pełnych złotych;
+    przy dywidendach — do pełnych groszy w górę (art. 63 § 1a)
+  - strata w roku = podatek 0; pole „odliczenie strat z lat ubiegłych"
+    (art. 9 ust. 2: max 50% straty rocznie, do 5 lat, nie więcej niż dochód)
+  - dywidendy: tabela z podatkiem należnym 19% i dopłatą po odliczeniu podatku
+    zapłaconego za granicą (do wysokości podatku należnego)
 - **Automatyczne wykrywanie typu raportu** (E\*TRADE, XTB, IBKR, Trading 212,
   Revolut, eToro) po wgraniu pliku `.xlsx` lub `.csv`
 
@@ -74,9 +93,11 @@ npm test           # node --test tests/test_app.mjs (Node.js ≥ 20)
 ```
 
 Testy obejmują parsowanie XLSX/CSV, logikę podatkową RSU/ESPP, przeliczenia NBP
-(mockowane), reguły opłaty za przelew, parsowanie i podsumowania XTB oraz
-parsery IBKR, Trading 212, Revolut i eToro (w tym parowanie FIFO).
-Szczegóły w [tests/README.md](tests/README.md).
+(mockowane), reguły opłaty za przelew, parsowanie i podsumowania XTB, parsery
+IBKR, Trading 212, Revolut i eToro (w tym parowanie FIFO), dzień rozliczenia
+(T+2/T+1, święta, `Settle Date`), zaokrąglenia (art. 63 Ordynacji podatkowej),
+odliczenie strat z lat ubiegłych, dopłatę podatku od dywidend oraz renderowanie
+wyników. Szczegóły w [tests/README.md](tests/README.md).
 
 Dane testowe są anonimizowane (fikcyjne „ACME") — można je wygenerować ponownie:
 

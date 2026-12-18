@@ -46,6 +46,25 @@
         </div>
       </section>
 
+      <!-- Settlement day (dzień rozliczenia = przeniesienie własności) -->
+      <section id="settlementSection" class="settlement-setting">
+        <label for="settlementMode" class="settlement-label">
+          Dzień powstania przychodu/kosztu:
+          <select id="settlementMode">
+            <option value="auto" selected>Automatycznie (T+1 dla E*TRADE, T+2 dla pozostałych)</option>
+            <option value="T2">T+2 — rynek UE</option>
+            <option value="T1">T+1 — rynek USA</option>
+            <option value="trade">Data transakcji (bez rozliczenia)</option>
+          </select>
+        </label>
+        <p class="note">Przychód powstaje w dniu przeniesienia własności instrumentów
+          (art. 17 ust. 1ab pkt 1 ustawy o PIT), czyli przy rozliczeniu transakcji
+          (art. 7 ust. 2 ustawy o obrocie instrumentami finansowymi). Kurs NBP —
+          z ostatniego dnia roboczego przed tą datą (art. 11a ustawy o PIT), dlatego
+          sprzedaż z końca grudnia rozliczona w styczniu wchodzi na następny rok.
+          Raporty z datą rozliczenia (IBKR: "Settle Date") używają jej wprost.</p>
+      </section>
+
       <!-- Loading -->
       <section id="loadingSection" class="hidden">
         <div class="loading-card">

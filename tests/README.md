@@ -86,8 +86,29 @@ wyciągu eToro budowane w pamięci przez SheetJS).
 | **RateFor/BrokerYearSummaries**| 3   | Kursy wielowalutowe („CUR\|ISO"), przeliczenie każdej strony    |
 | | | | po własnym kursie, strata = brak podatku                          |
 
-Zasady liczenia (jak dla XTB): przychód przeliczany kursem NBP z dnia
-poprzedzającego sprzedaż, koszt — kursem z dnia poprzedzającego zakup.
-Prowizje kupna i sprzedaży doliczane są do kosztów uzyskania. Dywidendy
-i odsetki prezentowane są wyłącznie informacyjnie (osobne opodatkowanie).
+Zasady liczenia (jak dla XTB): przychód przeliczany jest kursem NBP
+z ostatniego dnia roboczego poprzedzającego dzień rozliczenia sprzedaży,
+koszt — analogicznie z dnia rozliczenia zakupu. Prowizja zakupu idzie
+kursem zakupu, a prowizja sprzedaży — kursem sprzedaży (art. 11a ustawy
+o PIT). Dywidendy mają wyliczaną dopłatę podatku po odliczeniu podatku
+u źródła; odsetki prezentowane są informacyjnie.
+
+## Dzień rozliczenia, zaokrąglenia i podsumowania (testy Node)
+
+| Grupa                                  | Testy | Co pokrywają                                                 |
+|----------------------------------------|-------|--------------------------------------------------------------|
+| **Settlement dates**                   | 5     | T+2/T+1/data transakcji, weekendy i święta (Wielkanoc,        |
+| | | | Boże Ciało, Trzech Króli), `Settle Date` z IBKR,              |
+| | | | przeniesienie sprzedaży grudniowej na następny rok             |
+| **Rounding & tax (art. 63)**           | 4     | Zaokrąglanie podstawy i podatku do pełnych złotych (§ 1),     |
+| | | | do pełnych groszy w górę dla dywidend (§ 1a),                 |
+| | | | podatek nigdy ujemny, odliczenie strat z lat ubiegłych         |
+| **Prowizja sprzedaży**                 | 2     | Prowizja nogi sprzedaży po kursie dnia sprzedaży,            |
+| | | | wyłączanie prowizji (includeFees = false)                     |
+| **XTB commissions**                    | 2     | Odczyt Commission/Swap/Taxes, podział na obie nogi,            |
+| | | | doliczenie do kosztów i przełącznik                           |
+| **Dopłata od dywidend (art. 30a)**     | 3     | 19% minus podatek u źródła, limit odliczenia,                |
+| | | | zaokrąglenie do pełnych groszy w górę                         |
+| **Rendering (E\*TRADE / XTB / broker)** | 3    | Podsumowania per rok, pole odliczenia strat,                  |
+| | | | podatek 0 przy stracie, tabela dywidend z dopłatą             |
 

@@ -4,7 +4,7 @@
  * Prerequisite: npm install xlsx
  */
 
-import { describe, it, mock, beforeEach } from 'node:test';
+import { describe, it, mock, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -42,9 +42,14 @@ const moduleScope = {};
 const wrappedSource = `
   ${cleanedSource}
   Object.assign(moduleScope, {
-    WIRE_FEE_USD, esc, fmt, parseDateToIso, formatDate, subtractDays,
+    WIRE_FEE_USD, TAX_RATE, esc, fmt, parseDateToIso, formatDate, subtractDays,
+    addBusinessDays, easterSunday, isPolishHoliday,
+    settlementDate, saleTaxIso, costTaxIso,
+    setSettlementMode, getSettlementMode,
+    roundPln, roundUpGrosze, taxFromBase, dividendTopUp,
+    posFees, posCostValue, posRevenuePln, posCostPln,
     readTransactions, getNbpRate, fetchNbpRates, groupBySaleDate,
-    renderResults,
+    renderResults, renderXtbResults, renderBrokerResults,
     excelSerialToIso, xtbDateToIso, isXtbWorkbook, readXtbReport,
     xtbGroupBySaleDate, xtbRate, xtbYearSummaries, findPrevBusinessRate,
     parseAmount, parseDateAny, parseTimeAny, normCurrency,
@@ -56,8 +61,14 @@ const wrappedSource = `
 eval(wrappedSource);
 
 const {
-  WIRE_FEE_USD, esc, fmt, parseDateToIso, formatDate, subtractDays,
+  WIRE_FEE_USD, TAX_RATE, esc, fmt, parseDateToIso, formatDate, subtractDays,
+  addBusinessDays, easterSunday, isPolishHoliday,
+  settlementDate, saleTaxIso, costTaxIso,
+  setSettlementMode, getSettlementMode,
+  roundPln, roundUpGrosze, taxFromBase, dividendTopUp,
+  posFees, posCostValue, posRevenuePln, posCostPln,
   readTransactions, getNbpRate, fetchNbpRates, groupBySaleDate,
+  renderResults, renderXtbResults, renderBrokerResults,
   excelSerialToIso, xtbDateToIso, isXtbWorkbook, readXtbReport,
   xtbGroupBySaleDate, xtbRate, xtbYearSummaries, findPrevBusinessRate,
   parseAmount, parseDateAny, parseTimeAny, normCurrency,
@@ -65,6 +76,10 @@ const {
   isRevolutRows, readRevolutRows, isEtoroWorkbook, readEtoroReport,
   rateFor, brokerYearSummaries, brokerCurrencyTotals,
 } = moduleScope;
+
+// Historyczne testy operują na datach transakcji; testy dnia rozliczenia
+// przełączają tryb w swoim zakresie i zawsze go przywracają.
+beforeEach(() => setSettlementMode('trade'));
 
 // ─── Load example XLSX ───────────────────────────────────────────────────
 const EXAMPLE_FILE = join(__dirname, 'input', 'example', 'example_2025.xlsx');
@@ -647,6 +662,8 @@ function closedRow(o) {
   row[11] = o.profit;
   row[12] = o.purchaseValue;
   row[13] = o.saleValue;
+  row[16] = o.commission ?? null;
+  row[18] = o.swap ?? null;
   row[20] = 1;
   row[21] = 1;
   row[22] = 'Web';
@@ -901,10 +918,11 @@ describe('xtbYearSummaries', () => {
     assert.ok(Math.abs(y.taxablePln - 2359.065) < 0.001);
   });
 
-  it('computes 19% tax rounded to 2 decimals', () => {
+  it('rounds the base and the tax to whole zloty (art. 63 § 1)', () => {
     const [y] = xtbYearSummaries(xtbReport.positions, rates, 'USD');
-    // 2359.065 * 0.19 = 448.22235 → 448.22
-    assert.equal(y.taxPln, 448.22);
+    // taxable 2359.065 → podstawa 2359 zł, 2359 × 19% = 448.21 → 448 zł
+    assert.equal(y.basePln, 2359);
+    assert.equal(y.taxPln, 448);
   });
 
   it('loss year carries no tax', () => {
@@ -1030,14 +1048,18 @@ describe('matchLegsFifo', () => {
     assert.equal(positions[1].costIso, '2025-02-02');
   });
 
-  it('adds both fees to the cost of the matched position', () => {
+  it('splits fees between the acquisition and sale legs', () => {
     const positions = matchLegsFifo([
       leg('2025-01-02', 10, 100, { fee: 2 }),
       leg('2025-03-02', -10, 200, { fee: 3 }),
     ]);
     assert.equal(positions.length, 1);
-    assert.equal(positions[0].costValue, 105); // 100 + 2 + 3
+    assert.equal(positions[0].costValue, 100);    // wartość nabycia
+    assert.equal(positions[0].buyFeeValue, 2);    // prowizja zakupu
+    assert.equal(positions[0].saleFeeValue, 3);   // prowizja sprzedaży — kurs z dnia sprzedaży
     assert.equal(positions[0].revenueValue, 200);
+    assert.equal(posCostValue(positions[0]), 105);
+    assert.equal(positions[0].profit, 95);        // 200 − 102 − 3
   });
 
   it('handles short positions (sell first, buy back later)', () => {
@@ -1094,11 +1116,26 @@ describe('IBKR Activity Statement', () => {
     assert.equal(report.positions.length, 1);
     const [p] = report.positions;
     assert.equal(p.volume, 10);
-    assert.equal(p.costValue, 1002);   // 1000 + buy 1 + sell 1 commission
+    assert.equal(p.costValue, 1000);   // wartość nabycia
+    assert.equal(p.buyFeeValue, 1);
+    assert.equal(p.saleFeeValue, 1);   // sell commission — kurs z dnia sprzedaży
     assert.equal(p.revenueValue, 1200);
     assert.equal(p.costIso, '2025-03-03');
     assert.equal(p.saleIso, '2025-06-02');
     assert.equal(p.currency, 'USD');
+  });
+
+  it('uses the Settle Date column as the tax date when present', () => {
+    const rows = [
+      ['Trades', 'Header', 'DataDiscriminator', 'Asset Category', 'Currency', 'Symbol', 'Date/Time', 'Quantity', 'T. Price', 'C. Price', 'Proceeds', 'Comm/Fee', 'Basis', 'Realized P/L', 'MTM P/L', 'Code', 'Settle Date'],
+      ['Trades', 'Data', 'Order', 'Stocks', 'USD', 'AAPL', '2025-03-03, 15:30:00', 10, 100, 101, -1000, -1, 1001, 0, 0, 'O', '2025-03-06'],
+      ['Trades', 'Data', 'Order', 'Stocks', 'USD', 'AAPL', '2025-06-02, 15:30:00', -10, 120, 119, 1200, -1, -1001, 198, 0, 'C', '2025-06-05'],
+    ];
+    const [p] = readIbkrRows(rows).positions;
+    assert.equal(p.costSettleIso, '2025-03-06');
+    assert.equal(p.saleSettleIso, '2025-06-05');
+    setSettlementMode('T2');
+    assert.equal(saleTaxIso(p), '2025-06-05'); // explicit date wins over T+2
   });
 
   it('reads dividends and withholding tax (informational)', () => {
@@ -1195,12 +1232,14 @@ describe('Revolut statement', () => {
     assert.equal(isRevolutRows(t212FixtureRows()), false);
   });
 
-  it('matches BUY/SELL rows into a position with fees in cost', () => {
+  it('matches BUY/SELL rows into a position, fees split per leg', () => {
     const report = readRevolutRows(revolutRows);
     assert.equal(report.positions.length, 1);
     const [p] = report.positions;
     assert.equal(p.volume, 2);
-    assert.equal(p.costValue, 201);    // 2 × 100 + 0.5 + 0.5 fees
+    assert.equal(p.costValue, 200);    // 2 × 100 — wartość nabycia
+    assert.equal(p.buyFeeValue, 0.5);
+    assert.equal(p.saleFeeValue, 0.5); // sell fee — kurs z dnia sprzedaży
     assert.equal(p.revenueValue, 240); // 2 × 120
     assert.equal(p.costIso, '2025-01-06');
     assert.equal(p.saleIso, '2025-04-02');
@@ -1316,7 +1355,8 @@ describe('rateFor & brokerYearSummaries (multi-currency)', () => {
     // 100×4.0 + 50×4.1 = 400 + 205 = 605
     assert.equal(y.costPln, 605);
     assert.equal(y.taxablePln, 157);
-    assert.equal(y.taxPln, Math.round(157 * 0.19 * 100) / 100);
+    assert.equal(y.basePln, 157);
+    assert.equal(y.taxPln, 30); // 157 × 19% = 29.83 → 30 zł (art. 63 § 1)
     // per-currency subtotals are kept in original currencies
     assert.deepEqual(y.byCurrency.get('USD'), { revenue: 120, cost: 100 });
     assert.deepEqual(y.byCurrency.get('EUR'), { revenue: 60, cost: 50 });
@@ -1331,5 +1371,319 @@ describe('rateFor & brokerYearSummaries (multi-currency)', () => {
     const [y] = brokerYearSummaries(positions, rates);
     assert.ok(y.taxablePln < 0);
     assert.equal(y.taxPln, 0);
+  });
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Settlement dates (dzień rozliczenia = przeniesienie własności)
+// art. 17 ust. 1ab pkt 1 ustawy o PIT + art. 7 ust. 2 ustawy o obrocie
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('Settlement dates (dzień rozliczenia)', () => {
+  it('addBusinessDays skips weekends and Polish holidays', () => {
+    assert.equal(addBusinessDays('2026-02-02', 2), '2026-02-04'); // pn → śr
+    assert.equal(addBusinessDays('2026-02-02', 1), '2026-02-03'); // pn → wt
+    // pt 02.01.2026 + T+2: weekend i Trzech Króli (06.01) → 07.01
+    assert.equal(addBusinessDays('2026-01-02', 2), '2026-01-07');
+    // 31.12.2025 (śr) + T+2: 01.01 święto, 02.01 pt → 05.01 pn
+    assert.equal(addBusinessDays('2025-12-31', 2), '2026-01-05');
+    // 30.12.2025 (wt) + T+2: 31.12 śr, 01.01 święto, 02.01 pt
+    assert.equal(addBusinessDays('2025-12-30', 2), '2026-01-02');
+  });
+
+  it('Easter-based holidays are recognised', () => {
+    assert.equal(easterSunday(2025), '2025-04-20');
+    assert.equal(easterSunday(2026), '2026-04-05');
+    assert.ok(isPolishHoliday('2025-04-21')); // Poniedziałek Wielkanocny
+    assert.ok(isPolishHoliday('2025-06-19')); // Boże Ciało
+    assert.ok(isPolishHoliday('2026-01-01'));
+    assert.ok(isPolishHoliday('2025-12-26'));
+    assert.ok(isPolishHoliday('2025-04-20')); // Wielkanoc
+    assert.ok(!isPolishHoliday('2026-01-05'));
+  });
+
+  it('settlementDate applies the T+2 / T+1 / trade modes', () => {
+    setSettlementMode('T2');
+    assert.equal(settlementDate('2026-02-02'), '2026-02-04');
+    setSettlementMode('T1');
+    assert.equal(settlementDate('2026-02-02'), '2026-02-03');
+    setSettlementMode('trade');
+    assert.equal(settlementDate('2026-02-02'), '2026-02-02');
+    assert.throws(() => setSettlementMode('T3'), /Nieznany tryb/);
+  });
+
+  it('an explicit settle date (IBKR "Settle Date") always wins', () => {
+    setSettlementMode('T2');
+    assert.equal(settlementDate('2026-02-02', '2026-02-09'), '2026-02-09');
+  });
+
+  it('a December sale settles into the next tax year', () => {
+    setSettlementMode('T2');
+    const p = { saleIso: '2025-12-31', costIso: '2025-07-01' };
+    assert.equal(saleTaxIso(p), '2026-01-05');
+    assert.equal(costTaxIso(p), '2025-07-03');
+
+    const groups = groupBySaleDate([{
+      'Date Sold': '2025-12-31', 'Plan Type': 'RS',
+      'Total Proceeds': 1000, 'Acquisition Cost': 0,
+    }]);
+    assert.deepEqual([...groups.keys()], ['2026-01-05']);
+  });
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Rounding & tax (art. 63 Ordynacji podatkowej)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('Rounding & tax (art. 63 Ordynacji podatkowej)', () => {
+  it('roundPln rounds the base and tax to whole zloty (§ 1)', () => {
+    assert.equal(roundPln(2359.065), 2359);
+    assert.equal(roundPln(448.5), 449);
+    assert.equal(roundPln(448.49), 448);
+    assert.equal(roundPln(-10.5), -11);
+    assert.equal(roundPln(-10.4), -10);
+  });
+
+  it('roundUpGrosze rounds up to full grosze (§ 1a, dywidendy)', () => {
+    assert.equal(roundUpGrosze(6.3327), 6.34);
+    assert.equal(roundUpGrosze(10.0), 10);
+    assert.equal(roundUpGrosze(40.00000000000003), 40); // odporność na błąd floata
+  });
+
+  it('taxFromBase rounds base and tax, never returns a negative tax', () => {
+    assert.deepEqual(taxFromBase(2359.065), { deduction: 0, base: 2359, tax: 448 });
+    // strata w roku → podatek 0 (nie ujemny, jak w renderResults E*TRADE)
+    assert.deepEqual(taxFromBase(-5000), { deduction: 0, base: -5000, tax: 0 });
+  });
+
+  it('deducts losses from previous years, capped at the year income', () => {
+    // art. 9 ust. 2: odliczenie nie może przekroczyć dochodu roku
+    assert.deepEqual(taxFromBase(1000, 400), { deduction: 400, base: 600, tax: 114 });
+    const capped = taxFromBase(1000, 5000);
+    assert.equal(capped.deduction, 1000);
+    assert.equal(capped.base, 0);
+    assert.equal(capped.tax, 0);
+    // przy stracie nie ma czego odliczać
+    assert.equal(taxFromBase(-1000, 500).deduction, 0);
+  });
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Sell fee uses the sale-date rate (art. 11a ust. 2 ustawy o PIT)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('Prowizja sprzedaży po kursie dnia sprzedaży', () => {
+  const legs = [
+    { instrument: 'X', ticker: 'X', category: 'Akcje', currency: 'USD',
+      iso: '2025-01-02', ts: '2025-01-02', qty: 10, value: 100, fee: 2 },
+    { instrument: 'X', ticker: 'X', category: 'Akcje', currency: 'USD',
+      iso: '2025-03-02', ts: '2025-03-02', qty: -10, value: 200, fee: 3 },
+  ];
+
+  it('buy fee goes at the purchase rate, sell fee at the sale rate', () => {
+    const [p] = matchLegsFifo(legs);
+    const rates = new Map([
+      ['2025-01-02', { rate: 4.0, effectiveDate: '2024-12-31' }],
+      ['2025-03-02', { rate: 4.2, effectiveDate: '2025-02-28' }],
+    ]);
+    // 102 × 4,0 (wartość + prowizja zakupu) + 3 × 4,2 (prowizja sprzedaży)
+    assert.ok(Math.abs(posCostPln(p, rates, 'USD') - 420.6) < 1e-9);
+    // inaczej niż przy przeliczeniu całej prowizji kursem zakupu (420,0)
+    assert.ok(Math.abs(posCostPln(p, rates, 'USD') - 420.0) > 0.01);
+    // przychód idzie kursem dnia sprzedaży
+    assert.ok(Math.abs(posRevenuePln(p, rates, 'USD') - 200 * 4.2) < 1e-9);
+  });
+
+  it('fees can be excluded (includeFees = false)', () => {
+    const [p] = matchLegsFifo(legs);
+    const rates = new Map([
+      ['2025-01-02', { rate: 4.0, effectiveDate: '2024-12-31' }],
+      ['2025-03-02', { rate: 4.2, effectiveDate: '2025-02-28' }],
+    ]);
+    assert.equal(posCostPln(p, rates, 'USD', false), 400); // 100 × 4,0
+    assert.equal(posFees(p), 5);
+    assert.equal(posCostValue(p), 105);
+    assert.equal(posCostValue(p, false), 100);
+  });
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// XTB: commissions and fees (Commission / Swap / Taxes)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('XTB commissions (Commission/Swap/Taxes)', () => {
+  function buildXtbWithFees() {
+    const closed = [
+      ['Account number', '12345678'],
+      ['Closed Positions', ''],
+      XTB_CLOSED_HEADERS,
+      closedRow({
+        instrument: 'Nvidia', ticker: 'NVDA.US', volume: 10,
+        openPrice: 100, openSerial: excelSerial('2025-07-31'),
+        closePrice: 150, closeSerial: excelSerial('2026-01-05'),
+        profit: 488, purchaseValue: 1000, saleValue: 1500,
+        commission: -10, swap: -2,
+        positionId: '1',
+      }),
+    ];
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(closed), 'Closed Positions');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+      ['Account number', '12345678'],
+      ['Open Positions', ''],
+      ['Product', 'Metric', 'Amount', 'Currency'],
+      ['My Trades', 'Open position value', 1, 'USD'],
+    ]), 'Open Positions');
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+  }
+
+  const rates = new Map([
+    ['2025-07-31', { rate: 3.8, effectiveDate: '2025-07-30' }],
+    ['2026-01-05', { rate: 4.0, effectiveDate: '2026-01-02' }],
+  ]);
+
+  it('reads fees and splits them between both legs', () => {
+    const report = readXtbReport(buildXtbWithFees(), 'USD_test.xlsx');
+    const [p] = report.positions;
+    assert.equal(posFees(p), 12);      // |−10| + |−2|
+    assert.equal(p.buyFeeValue, 6);
+    assert.equal(p.saleFeeValue, 6);
+    assert.equal(report.currency, 'USD');
+  });
+
+  it('fees are costs — and can be switched off for value-inclusive reports', () => {
+    const report = readXtbReport(buildXtbWithFees(), 'USD_test.xlsx');
+    const [withFees] = xtbYearSummaries(report.positions, rates, 'USD', true);
+    const [withoutFees] = xtbYearSummaries(report.positions, rates, 'USD', false);
+
+    // 1006 × 3,8 + 6 × 4,0 = 3822,8 + 24 = 3846,8
+    assert.ok(Math.abs(withFees.costPln - 3846.8) < 1e-9);
+    assert.equal(withoutFees.costPln, 3800); // 1000 × 3,8
+    assert.ok(withFees.taxablePln < withoutFees.taxablePln);
+    assert.ok(withFees.feesPln > 0);
+  });
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Dividends: Polish tax top-up after foreign withholding (art. 30a)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('Dopłata od dywidend (art. 30a ustawy o PIT)', () => {
+  it('15% withholding leaves a top-up up to 19%', () => {
+    const r = dividendTopUp(1000, 150);
+    assert.equal(r.base, 1000);
+    assert.equal(r.due, 190);
+    assert.equal(r.topUp, 40);
+  });
+
+  it('withholding at or above 19% leaves no top-up', () => {
+    assert.equal(dividendTopUp(1000, 190).topUp, 0);
+    assert.equal(dividendTopUp(1000, 300).topUp, 0);
+  });
+
+  it('rounds up to full grosze (art. 63 § 1a)', () => {
+    const r = dividendTopUp(33.33, 0);
+    assert.equal(r.due, 6.34);   // 33,33 × 19% = 6,3327 → w górę do grosza
+    assert.equal(r.topUp, 6.34);
+  });
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Rendering: HTML for all three flows (DOM stubbed)
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe('Rendering (E*TRADE / XTB / broker)', () => {
+  const realDocument = globalThis.document;
+  let captured;
+
+  beforeEach(() => {
+    captured = new Map();
+    globalThis.document = {
+      getElementById: (id) => ({
+        classList: { add() {}, remove() {} },
+        set innerHTML(v) { captured.set(id, v); },
+        get innerHTML() { return captured.get(id) ?? ''; },
+        textContent: '',
+        value: '',
+        appendChild() {},
+        addEventListener() {},
+      }),
+      addEventListener() {},
+      createElement: () => ({ className: '', textContent: '' }),
+      querySelectorAll: () => [],
+    };
+  });
+
+  after(() => {
+    globalThis.document = realDocument;
+  });
+
+  const rateMap = (dates, rate = 4.0) =>
+    new Map(dates.map(iso => [iso, { rate, effectiveDate: '2026-01-01' }]));
+
+  it('E*TRADE: per-year summary, loss input and a floor at 0 for loss years', () => {
+    const txns = [
+      { 'Date Sold': new Date('2025-05-05'), 'Purchase Date': null, 'Plan Type': 'RS',
+        'Total Proceeds': 1000, 'Acquisition Cost': 0, 'Proceeds Per Share': 10 },
+      { 'Date Sold': new Date('2025-07-07'), 'Purchase Date': new Date('2024-02-02'),
+        'Plan Type': 'ESPP', 'Total Proceeds': 500, 'Acquisition Cost': 4000,
+        'Proceeds Per Share': 5 },
+    ];
+    const rates = rateMap(['2025-05-05', '2025-07-07', '2024-02-02']);
+    renderResults(txns, rates);
+
+    const html = captured.get('results') ?? '';
+    assert.ok(!/NaN|undefined/.test(html));
+    assert.ok(/Odliczenie strat z lat ubiegłych/.test(html));
+    assert.ok(/data-role="tax">0\.00 PLN</.test(html)); // strata → podatek 0
+    assert.ok(!/data-role="tax">-/.test(html));        // nigdy ujemny (punkt 3 feedbacku)
+  });
+
+  it('XTB: fees toggle and per-year summary with the loss input', () => {
+    const report = {
+      currency: 'USD',
+      positions: [
+        { instrument: 'Nvidia', ticker: 'NVDA.US', category: 'STOCK', type: 'BUY',
+          currency: 'USD', volume: 8, costValue: 1012, revenueValue: 1533.6,
+          buyFeeValue: 3, saleFeeValue: 3, profit: 515,
+          saleIso: '2026-01-05', costIso: '2025-07-31' },
+      ],
+      interestOps: [], interestTaxOps: [],
+    };
+    renderXtbResults(report, rateMap(['2026-01-05', '2025-07-31']));
+
+    const html = captured.get('results') ?? '';
+    assert.ok(!/NaN|undefined/.test(html));
+    assert.ok(/xtbFeesToggle/.test(html));
+    assert.ok(/Odliczenie strat z lat ubiegłych/.test(html));
+  });
+
+  it('broker: dividend table with the tax top-up', () => {
+    const report = {
+      broker: 'IBKR',
+      positions: [
+        { instrument: 'Apple', ticker: 'AAPL', category: 'Akcje', currency: 'USD',
+          type: 'BUY', volume: 10, costValue: 1000, revenueValue: 1200,
+          buyFeeValue: 1, saleFeeValue: 1, costIso: '2025-03-03', saleIso: '2026-06-02' },
+      ],
+      dividendOps: [{ iso: '2026-05-15', amount: 2.5, currency: 'USD' }],
+      dividendTaxOps: [{ iso: '2026-05-15', amount: 0.38, currency: 'USD' }],
+      interestOps: [],
+    };
+    const rates = rateMap(['2026-06-02', '2025-03-03', '2026-05-15'], 1);
+    renderBrokerResults(report, rates);
+
+    const html = captured.get('results') ?? '';
+    assert.ok(!/NaN|undefined/.test(html));
+    assert.ok(/Do dopłaty/.test(html));
+    // 2,50 × 19% = 0,475 → 0,48 zł minus 0,38 zł podatku u źródła = 0,10 zł
+    assert.ok(/0\.10/.test(html));
   });
 });
